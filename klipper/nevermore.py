@@ -894,6 +894,13 @@ class Nevermore:
         self.printer.register_event_handler(
             "gcode:request_restart", lambda t: self._handle_shutdown()
         )
+        # gcode:request_restart only fires when the printer is ready. A restart
+        # from an error/shutdown state skips it, the old worker keeps the
+        # exclusive serial port, and the next start times out connecting.
+        # klippy:disconnect is sent at the end of every run.
+        self.printer.register_event_handler(
+            "klippy:disconnect", self._handle_disconnect
+        )
 
         reactor = self.printer.get_reactor()
         self._timer_vent_servo_release_handle = reactor.register_timer(
@@ -987,6 +994,14 @@ class Nevermore:
         if self._printing != printing:
             self._printing = printing
             self.send_printing_state_commands(printing)
+
+    def _handle_disconnect(self) -> None:
+        # Must not raise: klippy runs the remaining disconnect handlers
+        # (including the MCUs') in the same list comprehension.
+        try:
+            self._interface.disconnect()
+        except Exception:
+            LOG.exception("disconnect on klippy:disconnect failed")
 
     def _handle_shutdown(self):
         self.send_printing_state_commands(False)  # release fan control & calibration
