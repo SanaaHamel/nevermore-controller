@@ -1229,7 +1229,11 @@ class NevermoreGlobal:
             gcode.register_mux_command(cmd, "NEVERMORE", None, go, desc=desc)
 
         printer.register_event_handler("klippy:ready", self._handle_ready)
-        reactor.register_timer(self._check_heaters, reactor.NOW)
+        # Started from `_handle_ready`: the check looks up `heater_bed`, which may
+        # not be loaded yet if the reactor runs timers during config load.
+        self._check_heaters_timer = reactor.register_timer(
+            self._check_heaters, reactor.NEVER
+        )
 
     def cmd_NEVERMORE_TEMPERATURE_WAIT(self, gcmd: GCodeCommand) -> None:
         min_temp: float = gcmd.get_float('MINIMUM', default=float('-inf'))
@@ -1286,6 +1290,8 @@ class NevermoreGlobal:
             for name in heaters.get_all_heaters()
             if self.EXTRUDER_HEATER_REGEX.fullmatch(name)
         ]
+        reactor = self.printer.get_reactor()
+        reactor.update_timer(self._check_heaters_timer, reactor.NOW)
 
     def _check_heaters(self, eventtime: float) -> float:
         hotends_active = any(heater.target_temp for heater in self._heaters)
