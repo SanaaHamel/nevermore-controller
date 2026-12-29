@@ -67,6 +67,7 @@ VOC_GATING_THRESHOLD_MIN = 175
 # Non-configurable constants
 CONTROLLER_ADVERTISEMENT_PERIOD = 0.5  # seconds, upper bound on adverts
 CONTROLLER_CONNECTION_DELAY = 5  # seconds, expected upper bound based on tests
+BT_GATT_TIMEOUT = 10  # seconds, upper bound on a single BLE GATT read/write
 NEVERMORE_SERIAL_BAUDRATE_DEFAULT = 115200
 
 NEVERMORE_SERVO_PERIOD = 1 / 50
@@ -335,10 +336,16 @@ class TransportBLE(Transport):
         inner: BleakGATTCharacteristic
 
         async def write(self, blob: bytes):
-            await self.client.write_gatt_char(self.inner, blob)
+            await asyncio.wait_for(
+                self.client.write_gatt_char(self.inner, blob), timeout=BT_GATT_TIMEOUT
+            )
 
         async def read(self):
-            return bytes(await self.client.read_gatt_char(self.inner))
+            return bytes(
+                await asyncio.wait_for(
+                    self.client.read_gatt_char(self.inner), timeout=BT_GATT_TIMEOUT
+                )
+            )
 
         @property
         def uuid(self):
@@ -870,13 +877,17 @@ def bt_address_validate(addr: str):
 def is_lost_connection_exception(e: Exception, is_connecting: bool = False) -> bool:
     if isinstance(e, bleak.exc.BleakDBusError):
         # potentially caused by noisy environments or poor timing
-        if e.dbus_error == "org.bluez.Error.NotConnected":
+        if e.dbus_error in (
+            "org.bluez.Error.NotConnected",
+            "org.bluez.Error.InProgress",
+        ):
             return True
 
         ANY_TIME_DBUS_ERRORS = {
             ("org.bluez.Error.Failed", "br-connection-canceled"),
             ("org.bluez.Error.Failed", "Software caused connection abort"),
             ("org.bluez.Error.Failed", "Operation already in progress"),
+            ("org.bluez.Error.Failed", "le-connection-abort-by-local"),
         }
 
         CONNECTING_DBUS_ERRORS = {
@@ -897,6 +908,8 @@ def is_lost_connection_exception(e: Exception, is_connecting: bool = False) -> b
         if "not connected" in msg:
             return True
         if "device disconnected" in msg:
+            return True
+        if "le-connection-abort" in msg:
             return True
 
     if isinstance(e, KeyError):
@@ -964,17 +977,37 @@ async def retry_if_disconnected(
         try:
             addr = device if isinstance(device, (BLEDevice, str)) else await device()
             timeout = 10 if connection_timeout is None else connection_timeout
-            async with BleakClient(addr, timeout=timeout) as client:
+            disconnected = asyncio.Event()
+
+            async with BleakClient(
+                addr,
+                timeout=timeout,
+                disconnected_callback=lambda _: disconnected.set(),
+            ) as client:
                 is_connected = True
-                return await go(client)
-        except asyncio.TimeoutError:
-            # `TimeoutError` after we've connected aren't a connection timeout
-            # and must not be suppressed.
-            if is_connected or connection_timeout is not None:
-                raise
-        except bleak.exc.BleakDeviceNotFoundError:
-            # same thing as `TimeoutError`
-            if is_connected or connection_timeout is not None:
+                go_task = asyncio.create_task(go(client))
+                disc_task = asyncio.create_task(disconnected.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {go_task, disc_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if go_task in done:
+                        return go_task.result()
+                    log.info("connection lost. attempting reconnection...")
+                except BaseException:
+                    go_task.cancel()
+                    disc_task.cancel()
+                    await asyncio.gather(go_task, disc_task, return_exceptions=True)
+                    raise
+        except (asyncio.TimeoutError, bleak.exc.BleakDeviceNotFoundError) as e:
+            if is_connected:
+                if not exc_filter(e):
+                    raise
+            elif connection_timeout is not None:
                 raise
         except Exception as e:
             if is_lost_connection_exception(e, not is_connected):

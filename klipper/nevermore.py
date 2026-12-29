@@ -85,6 +85,7 @@ CONTROLLER_CONNECTION_RETRY_DELAY_POST_CONNECT = 60
 
 # This is executed in a background thread so we can afford some timing slack.
 CONTROLLER_SERIAL_TIMEOUT = 0.5
+CONTROLLER_DISCONNECT_TIMEOUT = 5  # seconds, upper bound on waiting for worker teardown
 
 _A = TypeVar("_A")
 _B = TypeVar("_B")
@@ -261,11 +262,14 @@ class UNSAFE_LazyAsyncioEvent(asyncio.Event):
         self._set_in_ready_queue = False
 
     def set_threadsafe(self, loop: asyncio.AbstractEventLoop):
-        if self._set_in_ready_queue:
+        if self._set_in_ready_queue or loop.is_closed():
             return
         self._set_in_ready_queue = True
 
-        loop.call_soon_threadsafe(lambda: self.set())
+        try:
+            loop.call_soon_threadsafe(lambda: self.set())
+        except RuntimeError:
+            self._set_in_ready_queue = False
 
 
 class NevermoreInterface:
@@ -343,6 +347,7 @@ class NevermoreBackground(NevermoreInterface):
         self.connection_initial_timeout = connection_initial_timeout
 
         self._connected = threading.Event()
+        self._stop_event = threading.Event()
         self._loop = asyncio.new_event_loop()
         # HACK: Can't set this up yet b/c the loop isn't set.
         # It'll be available at some point before `self._connected` is set.
@@ -353,7 +358,7 @@ class NevermoreBackground(NevermoreInterface):
         #       but everyone before that had an implicit get-current-loop in the ctor.
         self._disconnect: UNSAFE_LazyAsyncioEvent = None
         self._led_dirty: UNSAFE_LazyAsyncioEvent = None
-        self._thread = Thread(target=self._worker)
+        self._thread = Thread(target=self._worker, daemon=True)
         self._thread.name = self.name
 
     @property
@@ -380,24 +385,33 @@ class NevermoreBackground(NevermoreInterface):
 
     @override
     def disconnect(self):
-        assert self._disconnect is not None, "pre-condition violated"
-        self._disconnect.set_threadsafe(self._loop)
+        self._stop_event.set()
+        if self._disconnect is not None:
+            self._disconnect.set_threadsafe(self._loop)
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=CONTROLLER_DISCONNECT_TIMEOUT)
 
     @override
     def send_command(self, cmd: Optional[Union[Command, PseudoCommand]]):
-        assert self._command_queue is not None, "cannot send commands before connecting"
-        if cmd is None:
+        if cmd is None or self._stop_event.is_set():
+            return
+        queue = self._command_queue
+        led_dirty = self._led_dirty
+        if queue is None or led_dirty is None or self._loop.is_closed():
             return
 
         if isinstance(cmd, Command):
-            self._command_queue.sync_q.put(cmd)
+            try:
+                queue.sync_q.put(cmd)
+            except RuntimeError:
+                pass
         elif isinstance(cmd, CmdWs2812MarkDirty):
-            self._led_dirty.set_threadsafe(self._loop)
+            led_dirty.set_threadsafe(self._loop)
         else:
             raise Exception(f"unhandled pseudo-command {cmd}")
 
     def _worker(self) -> None:
-        if self.nevermore is None:
+        if self.nevermore is None or self._stop_event.is_set():
             return  # Already dead and we didn't need to do anything...
 
         async def go():
@@ -406,6 +420,8 @@ class NevermoreBackground(NevermoreInterface):
             # HACK: Python < 3.10 compatibility - See comment in `__init__`.
             self._disconnect = UNSAFE_LazyAsyncioEvent()
             self._led_dirty = UNSAFE_LazyAsyncioEvent()
+            if self._stop_event.is_set():
+                self._disconnect.set()
 
             async def worker_setup():
                 try:
@@ -419,7 +435,12 @@ class NevermoreBackground(NevermoreInterface):
                 await self._disconnect.wait()
                 main.cancel()
 
-            await asyncio.gather(main, canceller())
+            cancel_task = asyncio.create_task(canceller())
+            try:
+                await main
+            finally:
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
 
         try:
             asyncio.set_event_loop(self._loop)
@@ -428,6 +449,18 @@ class NevermoreBackground(NevermoreInterface):
             self.log.info("disconnecting")
         except:
             self.log.exception("worker failed")
+        finally:
+            self._connected.clear()
+            if self._command_queue is not None:
+                self._command_queue.close()
+                try:
+                    self._loop.run_until_complete(self._command_queue.wait_closed())
+                except Exception:
+                    pass
+            try:
+                self._loop.close()
+            except Exception:
+                pass
 
     async def _worker_using(self, transport: Transport):
         comm = CommBindings(transport)
@@ -482,10 +515,11 @@ class NevermoreBackground(NevermoreInterface):
             await tasks
         finally:
             tasks.cancel()  # kill off all active tasks if any fail
+            await asyncio.gather(tasks, return_exceptions=True)
 
     async def _reconnect_retry(self, connection_start: float):
         self._connected.clear()
-        if self._disconnect.is_set():
+        if self._stop_event.is_set() or self._disconnect.is_set():
             return False
 
         delta = time.monotonic() - connection_start
@@ -541,7 +575,9 @@ class NevermoreBLE(NevermoreBackground):
             #       do this with `GCode::response_info`, but I don't
             #       know if there are rules/invariants about this.
             #       (e.g. only the active GCode/command may write)
-            if isinstance(e, bleak.exc.BleakError) or isinstance(e, EOFError):
+            if isinstance(
+                e, (bleak.exc.BleakError, EOFError, OSError, asyncio.TimeoutError)
+            ):
                 self.log.exception("attempting reconnection...", exc_info=e)
                 return True
 
@@ -595,7 +631,7 @@ class NevermoreBLE(NevermoreBackground):
 
         async def worker_using(client: BleakClient):
             self.log.info(f"connected to controller {client.address}")
-            await client.get_services()  # ensure services have been pulled
+            await asyncio.wait_for(client.get_services(), timeout=BT_GATT_TIMEOUT)
             await self._worker_using(TransportBLE(client))
 
         try:
@@ -886,6 +922,9 @@ class Nevermore:
 
         self.printer.add_object(f"fan_generic {self.fan.name}", self.fan)
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
+        self.printer.register_event_handler(
+            "klippy:disconnect", self._interface.disconnect
+        )
         self.printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
         self.printer.register_event_handler(
             "gcode:request_restart", lambda t: self._handle_shutdown()
