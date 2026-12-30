@@ -645,6 +645,20 @@ class NevermoreBLE(NevermoreBackground):
             )
         except CantInferWhichNevermoreToUse:
             pass  # quietly fail and move on
+        finally:
+            # Workaround for hbldh/bleak#1965 (fixed in commit 1be914cca6, bleak >= 3.0.2):
+            # bleak's BlueZManager holds a reference cycle to the event loop, so closing
+            # the loop on Klipper restart leaks an unread system D-Bus socket until
+            # dbus-broker exhausts the UID's byte quota. Safe to remove once bleak >= 3.0.2
+            # is required (or if NevermoreBLE reuses a single process-wide event loop).
+            try:
+                from bleak.backends.bluezdbus import manager as bluez_manager
+
+                inst = bluez_manager._global_instances.pop(self._loop, None)
+                if inst is not None and inst._bus is not None:
+                    inst._bus.disconnect()
+            except Exception:
+                pass
 
     @override
     async def _handle_command(self, comm: CommBindings, cmd: Command) -> None:
